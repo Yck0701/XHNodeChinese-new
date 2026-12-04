@@ -1,0 +1,29 @@
+name: Publish shared dictionaries
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+# Every formal release writer must use this lock. Manual/external release
+# scripts must be paused while this workflow publishes. See deployment notes.
+concurrency:
+  group: xh-release-publisher
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: vars.XH_DICTIONARY_PUBLISH_ENABLED == 'true' && vars.XH_RELEASE_LOCK_CONFIRMED == 'true'
+    environment: shared-dictionary-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Verify shared publication logic
+        run: python3 -m unittest discover -s .github/intake -p 'test_dictionary*.py' -v
+      - name: Publish against the current latest manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XH_DICTIONARY_PUBLISH_ENABLED: ${{ vars.XH_DICTIONARY_PUBLISH_ENABLED }}
+          XH_RELEASE_LOCK_CONFIRMED: ${{ vars.XH_RELEASE_LOCK_CONFIRMED }}
+        run: python3 .github/intake/dictionary_publish.py

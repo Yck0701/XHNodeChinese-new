@@ -1,0 +1,37 @@
+name: Review contributed dictionaries
+on:
+  issues:
+    types: [opened, edited, reopened]
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+concurrency:
+  group: xh-dictionary-intake
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.issue.title, '[词库投稿]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Test data-only dictionary intake
+        run: python3 -m unittest discover -s .github/intake -p 'test_dictionary*.py' -v
+      - name: Validate and prepare reviewed dictionary PR
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/intake/dictionary_intake.py
+      - name: Preserve validated review data if PR creation is unavailable
+        if: always() && github.event_name == 'issues'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dictionary-review-${{ github.event.issue.number }}
+          path: .github/intake-output/dictionary-*.json
+          if-no-files-found: ignore
+          retention-days: 30
