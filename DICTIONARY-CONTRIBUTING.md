@@ -1,7 +1,7 @@
 # 提交个人词库
 
-1. 在虚幻翻译插件中选择“提交个人词库”。
-2. 先查看本地检查报告。插件会过滤项目路径、疑似密钥、非引擎来源、空译文和重复项；不会修改原来的个人词典或长文本。
+1. 打开「虚幻翻译插件 → 词典与覆盖 → 提交个人词库到共享库」。
+2. 打开「本地审阅.txt」核对可提交的译文。插件会区分本地新增、可提交和来源待核实。待核实项只列出原文件的词条序号，不进入 ZIP。路径、疑似密钥、空译文和重复项会单独统计，个人文件保持原样。
 3. 确认可以公开分享后，登录自己的 GitHub 账号，把生成的 `XH-dictionary-*.zip` 拖入已填好的投稿页面，勾选同意并提交。
 4. 机器人再次校验、去重，生成词库审核 PR。维护者审核合并并发布共享词库后，其他用户可以用管理器更新。
 
@@ -21,7 +21,7 @@
    python cloud-intake/prepare_dictionary_intake.py --output-root output/dictionary-intake-stage --terms output/XHPluginManager/shared/User.csv --long-texts output/XHPluginManager/shared/LongText.csv --engine "D:/Epic/UE_5.8"
    ```
 
-   `--engine` 支持安装根目录与内部的 `Engine` 目录，会自动识别；缺少英文引擎本地化数据时明确报错，不会静默生成空目录。可以重复提供 `--engine`，合并多个支持版本；也可提供维护者预先生成的 `--catalogue 引擎目录.json`。只给基线、不提供引擎目录时，白名单只认识基线中已有的英文来源，新来源会被拒收。脚本不会登录、上传或读取安装工程的个人词典。
+   `--engine` 支持安装根目录与内部的 `Engine` 目录，会自动识别；缺少英文引擎本地化数据时明确报错，不会静默生成空目录。可以重复提供 `--engine`，合并多个支持版本；也可提供维护者预先生成的 `--catalogue 引擎目录.json`。重建时会保留插件已发布和维护者目录中原有的来源与作用域哈希。新增动态标签需在受信任的引擎资源中逐条核对，禁止从个人词库或工程缓存生成授权名单。发布之前，将生成的 `catalog/dictionary-sources.json` 同步到插件 `Content/Python/xh_node_chinese/dictionary-sources.json`，检查两份文件的 SHA-256 一致。脚本不会登录、上传或读取安装工程的个人词典。
 
 2. 将准备好的文件提交到发布仓库默认分支：
 

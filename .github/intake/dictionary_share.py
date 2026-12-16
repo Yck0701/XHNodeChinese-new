@@ -27,6 +27,7 @@ MEMBERS = {'submission.json', 'Terms.csv', 'LongText.csv'}
 CONSENT = '- [x] 我确认有权公开分享本次词库译文，并同意接入公共共享词库。'
 TRUSTED_DICTIONARIES = ('Base.csv', 'UI.csv', 'Graph.csv', 'Descriptions.csv',
                         'Shared.csv', 'SharedLongText.csv')
+SOURCE_INDEX = Path(__file__).with_name('dictionary-sources.json')
 
 
 def canonical(data):
@@ -76,12 +77,14 @@ def rejected_reason(row):
     joined = '\n'.join(row.get(k, '') for k in FIELDS)
     if any(ord(c) < 32 and c not in '\r\n\t' for c in joined):
         return 'control_character'
-    if (re.search(r'(?i)(?:\b[A-Z]:[\\/]|\\\\[^\\\s]+\\|/(?:Game|Users|home|private|tmp)(?:/|\b))', joined)
-            or re.search(r'\b(?:NS|NE|MI|M|BP|T|SM|SK|FX|DA|DT|MPC|MF|Lvl)_[\w\u3400-\u9fff]+', joined)):
+    # Chinese characters count as Unicode word characters. Restrict only
+    # the boundary to ASCII so adjacent paths and credentials remain visible.
+    if (re.search(r'(?i)(?:(?a:\b)[A-Z]:[\\/]|\\\\[^\\\s]+\\|/(?:Game|Users|home|private|tmp)(?:/|(?a:\b)))', joined)
+            or re.search(r'(?a:\b)(?:NS|NE|MI|M|BP|T|SM|SK|FX|DA|DT|MPC|MF|Lvl)_[\w\u3400-\u9fff]+', joined)):
         return 'project_or_personal_path'
-    if (re.search(r'(?i)\b(?:sk-|ak-|ghp_|github_pat_)[A-Za-z0-9_-]{12,}', joined)
+    if (re.search(r'(?i)(?a:\b)(?:sk-|ak-|ghp_|github_pat_)[A-Za-z0-9_-]{12,}', joined)
             or re.search(r'(?i)(?:api[_ -]?key|access[_ -]?token|password)\s*[:=]\s*[^\s,;]{6,}', joined)
-            or re.search(r'(?i)\bBearer\s+[A-Za-z0-9._-]{12,}', joined)
+            or re.search(r'(?i)(?a:\b)Bearer\s+[A-Za-z0-9._-]{12,}', joined)
             or re.search(r'-----BEGIN [A-Z ]*PRIVATE KEY-----', joined)
             or re.search(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', joined)):
         return 'possible_private_data'
@@ -173,7 +176,21 @@ def compiled_allowlist(allowlist):
     return result
 
 
-def merge_rows(existing, submitted, allowlist):
+def load_source_index():
+    """The release ships the intake's exact hashes, independent of project assets."""
+    try:
+        if SOURCE_INDEX.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError
+        data = json.loads(SOURCE_INDEX.read_bytes())
+        if (not isinstance(data, dict) or set(data) != {'schema', 'sources', 'scoped_identities'}
+                or not data.get('sources')):
+            raise ValueError
+        return compiled_allowlist(data)
+    except (OSError, ValueError) as error:
+        raise ValueError('共享词库来源索引缺失或损坏，请重新安装完整插件后再试。') from error
+
+
+def merge_rows(existing, submitted, allowlist, pending=None):
     """Existing shared choices always win; duplicates never cause rewrites."""
     allowlist = compiled_allowlist(allowlist)
     result, known = [], {}
@@ -186,8 +203,6 @@ def merge_rows(existing, submitted, allowlist):
     excluded = Counter()
     for original in submitted:
         reason = rejected_reason(original)
-        if not reason and not allowed(original, allowlist):
-            reason = 'unverified_engine_source'
         if reason:
             excluded[reason] += 1
             continue
@@ -201,6 +216,13 @@ def merge_rows(existing, submitted, allowlist):
                 report['conflicts'].append({'source': row['Source'], 'namespace': row['Namespace'],
                     'key': row['Key'], 'category': row['Category'],
                     'shared': prior['Translation'], 'submitted': row['Translation']})
+            continue
+        # An existing local translation can be compared without publishing it.
+        # Every new identity still needs an exact match in the intake index.
+        if not allowed(row, allowlist):
+            excluded['unverified_engine_source'] += 1
+            if pending is not None:
+                pending.append(key)
             continue
         known[key] = row
         result.append(row)
@@ -269,6 +291,25 @@ def issue_body(archive_hash, count):
             + CONSENT.replace('[x]', '[ ]') + '\n\n附件：\n')
 
 
+def review_summary(report):
+    excluded = report['excluded']
+    private = excluded.get('project_or_personal_path', 0) + excluded.get('possible_private_data', 0)
+    empty = excluded.get('empty', 0)
+    limit = excluded.get('batch_row_limit', 0)
+    other = sum(excluded.values()) - private - empty - limit - report['pending_verification']
+    lines = [
+        f"读入 {report['input_rows']} 行，本地新增 {report['local_new']} 条",
+        f"可提交 {report['added']} 条 · 来源待核实 {report['pending_verification']} 条",
+        f"个人重复 {report['personal_duplicate_rows']} 行 · 已收录 {report['duplicates']} 条 · 冲突 {len(report['conflicts'])} 条",
+        f"路径或隐私 {private} 条 · 空白 {empty} 条 · 其他无效 {other} 条",
+    ]
+    if limit:
+        lines.append(f"超出单包上限 {limit} 条，本次未打包。")
+    if report['pending_verification']:
+        lines.append('来源待核实的词条仍可在本机使用，未放入 ZIP。更新来源索引后可重新检查。')
+    return '\n'.join(lines)
+
+
 def prepare(plugin, save, known_shared=None, catalogue=None):
     """Prepare a local review bundle; the caller opens the returned issue URL."""
     from . import core
@@ -289,24 +330,35 @@ def prepare(plugin, save, known_shared=None, catalogue=None):
     # Bundled files have the same last-wins precedence as the live resolver;
     # the cloud merger itself still keeps its current published choices.
     existing = list({identity(r): r for r in existing}.values())
-    trusted = make_allowlist(catalogue or (), approved)
-    candidates = core.load_dictionary(plugin/'Dictionaries/User.csv', include_empty=True)
-    candidates += core.load_dictionary(save/'LongText.csv', include_empty=True)
+    # Older editor sessions pass a filtered catalogue. Keep the argument for
+    # compatibility, but never infer publication eligibility from local assets.
+    trusted = load_source_index()
     # Match personal-dictionary precedence without changing the user's files.
-    last = {}
-    for row in candidates:
-        key = identity(row)
-        if not row['Translation'] and key in last:
-            # An untranslated collection row does not clear an earlier live
-            # personal translation (the resolver ignores empty translations).
-            continue
-        last[key] = row
-    merged, report = merge_rows(existing, list(last.values()), trusted)
-    report.update(input_rows=len(candidates), personal_duplicate_rows=len(candidates)-len(last),
-                  approved_existing=len({identity(r) for r in existing}),
+    last, locations, count = {}, {}, 0
+    for path in (plugin/'Dictionaries/User.csv', save/'LongText.csv'):
+        for number, row in enumerate(core.load_dictionary(path, include_empty=True), 1):
+            count += 1
+            key = identity(row)
+            if not row['Translation'] and key in last:
+                continue
+            last[key] = row
+            locations[key] = (path.name, number)
+    # Restrict repeated validation to hashes present in this user's input.
+    requested = make_allowlist(shared=last.values())
+    trusted = {'schema': 1, **{k: set(requested[k]).intersection(trusted[k])
+                              for k in ('sources', 'scoped_identities')}}
+    pending = []
+    merged, report = merge_rows(existing, list(last.values()), trusted, pending)
+    records = {}
+    for key in pending:
+        filename, number = locations[key]
+        records.setdefault(filename, []).append(number)
+    report.update(input_rows=count, personal_duplicate_rows=count-len(last),
+                  approved_existing=len(existing), local_new=report['added']+len(pending),
+                  pending_verification=len(pending), pending_records=records,
                   public_destination='https://github.com/'+REPO,
                   uploaded=False)
-    new = merged[len({identity(r) for r in existing}):]
+    new = merged[len(existing):]
     if len(new) > MAX_ROWS:
         report['excluded']['batch_row_limit'] = len(new)-MAX_ROWS
         new = new[:MAX_ROWS]
@@ -336,5 +388,17 @@ def prepare(plugin, save, known_shared=None, catalogue=None):
         core.atomic_write(body_path, body.encode('utf-8'))
         url = 'https://github.com/'+REPO+'/issues/new?'+urlencode({'title':'[词库投稿] '+str(len(new))+' 条引擎译文', 'body':body})
         output.update(archive=str(archive_path), issue_url=url, body_path=str(body_path))
+    preview = folder/'本地审阅.txt'
+    lines = [review_summary(report), '', '可提交的译文（请核对后仅上传 ZIP）']
+    for row in new:
+        scope = ', '.join(f'{k}={row[k]}' for k in SCOPES if row[k])
+        prefix = f'[{scope}] ' if scope else ''
+        lines.append(f"{prefix}{row['Source']} → {row['Translation']}")
+    if records:
+        lines.extend(['', '来源待核实（仅列出原文件中的词条序号，从 1 开始，不计表头、注释和空行）'])
+        for filename, numbers in records.items():
+            lines.append(filename + '  ' + ', '.join(map(str, sorted(numbers))))
+    core.atomic_write(preview, ('\n'.join(lines)+'\n').encode('utf-8-sig'))
+    output['preview_path'] = str(preview)
     core.write_json(report_path, report)
     return output
